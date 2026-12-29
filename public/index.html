@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Morning handover</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: #f4f5f7; color: #1c232b; }
+  header { background: #202b35; color: #fff; padding: 1rem; }
+  header > div, main { max-width: 56rem; margin: auto; }
+  h1 { margin: 0; font-size: 1.4rem; } header p { margin: .25rem 0; }
+  main { padding: 1rem; }
+  button, input { font: inherit; padding: .35rem .7rem; }
+  textarea { width: 100%; box-sizing: border-box; height: 7rem; }
+  #cards { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
+  .card { flex: 1 1 8rem; background: #fff; border-top: 4px solid var(--c); padding: .5rem 1rem; }
+  button.card { text-align: left; border-width: 4px 0 0; cursor: pointer; }
+  .card[aria-selected=true] { background: #202b35; color: #fff; }
+  .card b { display: block; font-size: 1.8rem; }
+  .act { --c: #c0262d; } .pending { --c: #b7791f; } .fyi { --c: #6b7280; } .unclassified { --c: #6d28d9; }
+  h2 { font-size: 1rem; color: var(--c); margin: 1.5rem 0 .5rem; }
+  .item, .group { background: #fff; border-left: 5px solid var(--c); padding: .6rem .8rem; margin: .5rem 0; overflow-wrap: anywhere; }
+  .group .item { border-left-width: 3px; background: #fafafa; }
+  .tag { display: inline-block; border: 1px solid #c4c9d0; border-radius: 1rem; padding: 0 .6rem; margin: .25rem .35rem .25rem 0; font-size: .8rem; }
+  .flag { background: #fff3cd; border-color: #e0b94d; }
+  .warn { background: #fff3cd; border: 1px solid #e0b94d; padding: .6rem .8rem; margin: .5rem 0; }
+  summary { cursor: pointer; }
+  pre { white-space: pre-wrap; background: #f4f5f7; padding: .5rem; margin: .25rem 0 .75rem; }
+</style>
+<header><div>
+  <h1 id="hotel">Night-shift handover</h1>
+  <p id="meta"></p>
+  <label>Handover morning <input type="date" id="date" value="2026-05-30"></label>
+  <button id="go">Generate Handover</button>
+</div></header>
+<main>
+  <details><summary>Input data</summary>
+    <label>Request JSON (hotel and events)<textarea id="json"></textarea></label>
+    <label>Night log text<textarea id="prose"></textarea></label>
+  </details>
+  <p id="status" role="status">Choose a morning and generate the handover.</p>
+  <div id="out"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+// textContent only: source and model text is untrusted.
+const el = (tag, text = '', cls = '') => Object.assign(document.createElement(tag), { textContent: text, className: cls });
+const words = s => s.replaceAll('_', ' ');
+const sections = { act: 'ACT NOW', pending: 'PENDING', fyi: 'FYI' };
+const rank = Object.keys(sections);
+
+async function loadSample() {
+  const res = await fetch('/sample');
+  if (!res.ok) throw new Error('Could not load the sample data.');
+  const { hotel, events, proseText } = await res.json();
+  $('json').value = JSON.stringify({ hotel, events }, null, 2);
+  $('prose').value = proseText;
+  header(hotel, $('date').value);
+}
+
+function header(hotel, date) {
+  const offset = hotel.timezone;
+  const prev = new Date(Date.parse(date) - 864e5).toISOString().slice(0, 10);
+  $('hotel').textContent = hotel.name;
+  $('meta').textContent = `UTC${offset} · Handover ${date} · Shift ${prev} 23:00 to ${date} 07:00`;
+}
+
+// Source times are shown in the hotel's timezone, not the browser's.
+function when(id, time, offset) {
+  if (!time) return 'date unknown';
+  const [h, m] = offset.slice(1).split(':').map(Number);
+  const local = new Date(Date.parse(time) + (offset[0] === '-' ? -1 : 1) * (h * 60 + m) * 6e4).toISOString();
+  const text = `${local.slice(0, 10)} ${local.slice(11, 16)}`;
+  return id.startsWith('prose_') ? `shift ending ${text}` : text;
+}
+
+function card(item, data, offset) {
+  const box = el('article', '', `item ${item.priority}`);
+  box.append(el('div', item.room && !item.text.includes(item.room) ? `Room ${item.room}: ${item.text}` : item.text));
+  box.append(el('span', 'State: ' + words(item.state), 'tag'));
+  if (item.classified === false) box.append(el('span', 'Unclassified, needs review', 'tag flag'));
+  for (const f of item.flags ?? []) box.append(el('span', words(f), 'tag flag'));
+  const evidence = el('details');
+  evidence.append(el('summary', `Source evidence (${item.refs.length})`));
+  for (const ref of item.refs) {
+    const source = data.sources[ref];
+    evidence.append(el('strong', `${ref} · ${when(ref, source.time, offset)}`), el('pre', source.text));
+  }
+  box.append(evidence);
+  return box;
+}
+
+function render(data, offset) {
+  const out = $('out');
+  const notes = data.warnings.filter(w => !w.startsWith('Check'));
+  const checks = data.warnings.filter(w => w.startsWith('Check'));
+  for (const w of notes) out.append(el('div', '⚠ ' + w, 'warn'));
+  if (checks.length) {
+    const box = el('details', '', 'warn');
+    box.append(el('summary', `⚠ ${checks.length} item(s) flagged for checking`), ...checks.map(w => el('p', w)));
+    out.append(box);
+  }
+  if (!data.items.length) return out.append(el('p', 'No handover items. This does not confirm that the night was clear.'));
+
+  const cards = el('div'); cards.id = 'cards';
+  const unknown = data.items.filter(i => i.classified === false);
+  const known = data.items.filter(i => i.classified !== false);
+  out.append(cards);
+  const panels = [];
+  // Each summary card is a tab. Unclassified entries get their own.
+  const tab = (label, n, cls) => {
+    const button = el('button', label, `card ${cls}`);
+    button.prepend(el('b', n));
+    button.setAttribute('role', 'tab');
+    const panel = el('section');
+    panel.setAttribute('role', 'tabpanel');
+    button.onclick = () => panels.forEach(([b, p]) => { b.setAttribute('aria-selected', b === button); p.hidden = p !== panel; });
+    panels.push([button, panel]);
+    cards.append(button);
+    out.append(panel);
+    return panel;
+  };
+  cards.setAttribute('role', 'tablist');
+  // A group sits in the section of its most urgent child.
+  const units = new Map();
+  for (const item of known) {
+    const key = item.groupId ?? item;
+    units.set(key, [...(units.get(key) ?? []), item]);
+  }
+  for (const p of rank) {
+    const panel = tab(sections[p], known.filter(i => i.priority === p).length, p);
+    panel.append(el('h2', sections[p], p));
+    const here = [...units.values()].filter(u => rank.find(r => u.some(i => i.priority === r)) === p);
+    if (!here.length) panel.append(el('p', 'Nothing to show in this tab.'));
+    for (const members of here) {
+      if (!members[0].groupId) { panel.append(card(members[0], data, offset)); continue; }
+      const group = el('details', '', `group ${p}`);
+      const states = members.map(i => `${i.room ?? 'item'}: ${words(i.state)}`).join(' · ');
+      group.append(el('summary', `${members[0].groupTitle} (${members.length}) · ${states}`), ...members.map(i => card(i, data, offset)));
+      panel.append(group);
+    }
+  }
+  if (unknown.length) tab('UNCLASSIFIED', unknown.length, 'unclassified').append(...unknown.map(i => card(i, data, offset)));
+  panels[0][0].click();
+}
+
+async function run() {
+  $('go').disabled = true;
+  $('out').replaceChildren();
+  $('status').textContent = 'Loading…';
+  try {
+    if (!$('json').value) await loadSample();
+    const request = { ...JSON.parse($('json').value), proseText: $('prose').value, morningDate: $('date').value };
+    const res = await fetch('/handover', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error ?? data.message);
+    header(request.hotel, data.morningDate);
+    render(data, request.hotel.timezone);
+    $('status').textContent = '';
+    $('go').textContent = 'Generate Handover';
+  } catch (error) {
+    $('status').textContent = 'Failed: ' + error.message;
+    $('go').textContent = 'Retry';
+  }
+  $('go').disabled = false;
+}
+$('go').onclick = run;
+loadSample().catch(e => $('status').textContent = e.message);
+</script>
+</html>
